@@ -816,7 +816,7 @@ bool QsvEncoder::submitSurface(SurfaceSlot* slot, int64_t pts, bool key, std::st
     for (int retry = 0; retry < 100; ++retry) {
         st = fn_.encFrameAsync(session_, pCtrl, &slot->surface, &bitstream_, &syncp);
         if (st == mfx::MFX_WRN_DEVICE_BUSY) {
-            if (retry < 3) SwitchToThread(); else Sleep(1);
+            SwitchToThread();
             continue;
         }
         break;
@@ -866,7 +866,7 @@ bool QsvEncoder::drain(unsigned /*timeoutMs*/, std::string* err) {
         mfx::mfxStatus st = fn_.encFrameAsync(session_, nullptr, nullptr, &bitstream_, &syncp);
         if (st == mfx::MFX_ERR_MORE_DATA) break;
         if (st == mfx::MFX_WRN_DEVICE_BUSY) {
-            if (retry < 3) SwitchToThread(); else Sleep(1);
+            SwitchToThread();
             continue;
         }
         if (st < mfx::MFX_ERR_NONE) {
