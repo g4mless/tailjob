@@ -636,6 +636,7 @@ bool QsvEncoder::open(ID3D11Device* captureDevice, ID3D11Device* intelDevice,
         return false;
     }
 
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     if (captureDevice) {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = static_cast<UINT>(width);
