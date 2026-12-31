@@ -1,4 +1,5 @@
 #include "Encoder.h"
+#include "QsvEncoder.h"
 #include <codecapi.h>
 #include <d3d10.h>
 #include <d3d11.h>
@@ -89,8 +90,10 @@ void Encoder::setCodecU32(ICodecAPI* api, const GUID& prop, UINT32 val) {
     api->SetValue(&prop, &v);
 }
 
-std::vector<std::string> encoders(UINT /*vendor*/, VideoCodec codec) {
-    return {codec == VideoCodec::H265 ? "hevc_mf" : "h264_mf"};
+std::vector<std::string> encoders(UINT vendor, VideoCodec codec) {
+    if (codec == VideoCodec::H265) return {"hevc_mf"};
+    if (vendor == 0x8086) return {"h264_mf", "h264_qsv"};
+    return {"h264_mf"};
 }
 
 void Encoder::AsyncState::shutdownMftLocked() {
@@ -129,6 +132,7 @@ Encoder::AsyncState::~AsyncState() {
 Encoder::Encoder() : st_(std::make_shared<AsyncState>()) {}
 
 Encoder::~Encoder() {
+    qsv_.reset();
     if (st_) {
         {
             std::lock_guard lk(st_->callbackMutex);
@@ -169,7 +173,21 @@ Encoder::~Encoder() {
 
 bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int h, int fps, int bitrate,
                    ID3D11Device* encodeDevice, std::string* err, H264Profile h264Profile, bool hdr) {
-    if (st_->mft || eventCallback_) { if (err) *err = "Encoder already open"; return false; }
+    if (st_->mft || eventCallback_ || qsv_) { if (err) *err = "Encoder already open"; return false; }
+    if (backend == "h264_qsv") {
+        auto qsv = std::make_unique<QsvEncoder>();
+        if (!qsv->open(device, encodeDevice ? encodeDevice : device, w, h, fps, bitrate, h264Profile, err)) {
+            return false;
+        }
+        width_ = w;
+        height_ = h;
+        fps_ = std::max(1, fps);
+        targetBitrate_ = std::max(1, bitrate);
+        appliedBitrate_ = targetBitrate_;
+        friendlyName_ = qsv->friendlyName();
+        qsv_ = std::move(qsv);
+        return true;
+    }
     if (!ensureMediaFoundation(err)) return false;
 
     software_ = (backend == "h264_mf_software");
@@ -465,12 +483,22 @@ void Encoder::applyBitrate(int bitrate) {
 }
 
 void Encoder::setPacketCallback(Packet callback) {
+    if (qsv_) {
+        qsv_->setPacketCallback(std::move(callback));
+        return;
+    }
     std::lock_guard lk(st_->callbackMutex);
     st_->packetCallback = std::move(callback);
 }
 
 void Encoder::setBitrate(int bitrate) {
     if (bitrate <= 0) return;
+    if (qsv_) {
+        targetBitrate_ = bitrate;
+        appliedBitrate_ = bitrate;
+        qsv_->setBitrate(bitrate);
+        return;
+    }
     std::lock_guard lk(st_->mftMutex);
     targetBitrate_ = bitrate;
     applyBitrate(bitrate);

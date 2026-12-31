@@ -24,6 +24,8 @@ struct ICodecAPI;
 
 namespace tv {
 
+class QsvEncoder;
+
 bool tailVisionEnabled();
 enum class VideoCodec { H264, H265 };
 
@@ -118,6 +120,7 @@ private:
                       std::string* err, bool isStaticSettle);
     void applyBitrate(int bitrate);
 
+    std::unique_ptr<QsvEncoder> qsv_;
     std::shared_ptr<AsyncState> st_;
     ComPtr<IMFAsyncCallback> eventCallback_;
     ComPtr<ICodecAPI> codecApi_;
