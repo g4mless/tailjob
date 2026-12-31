@@ -225,10 +225,14 @@ void QsvEncoder::close() {
     surfaces_.clear();
     bitstreamBuf_.clear();
     bitstream_ = {};
-    if (staging_) {
-        staging_->Release();
-        staging_ = nullptr;
+    for (auto*& tex : staging_) {
+        if (tex) {
+            tex->Release();
+            tex = nullptr;
+        }
     }
+    stagingWrite_ = 0;
+    stagingPrimed_ = false;
     if (captureContext_) {
         captureContext_->Release();
         captureContext_ = nullptr;
@@ -642,11 +646,15 @@ bool QsvEncoder::open(ID3D11Device* captureDevice, ID3D11Device* intelDevice,
         desc.SampleDesc.Count = 1;
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (!setHrError(captureDevice->CreateTexture2D(&desc, nullptr, &staging_),
-                        "Create QSV staging readback surface", err)) {
-            close();
-            return false;
+        for (int i = 0; i < 2; ++i) {
+            if (!setHrError(captureDevice->CreateTexture2D(&desc, nullptr, &staging_[i]),
+                            "Create QSV staging readback surface", err)) {
+                close();
+                return false;
+            }
         }
+        stagingWrite_ = 0;
+        stagingPrimed_ = false;
         captureDevice->AddRef();
         captureDevice_ = captureDevice;
         captureDevice_->GetImmediateContext(&captureContext_);
@@ -668,10 +676,17 @@ void QsvEncoder::setPacketCallback(PacketCallback callback) {
 
 bool QsvEncoder::applyBitrateResetLocked(int bitrate) {
     if (!encoderInitialized_ || !session_ || bitrate <= 0) return false;
+    static ULONGLONG lastResetTick = 0;
+    const ULONGLONG now = GetTickCount64();
+    const int prev = appliedBitrate_ > 0 ? appliedBitrate_ : bitrate;
+    const int diff = bitrate > prev ? (bitrate - prev) : (prev - bitrate);
+    if (lastResetTick != 0 && (now - lastResetTick) < 1000ULL) return false;
+    if (diff < 250000 && diff * 100 < prev * 15) return false;
     mfx::mfxU16 targetKbps = 0, maxKbps = 0, bufferKB = 0, initialDelayKB = 0;
     computeKbpsAndBuffer(bitrate, fps_, targetKbps, maxKbps, bufferKB, initialDelayKB);
     if (params_.mfx.TargetKbps == targetKbps && params_.mfx.MaxKbps == maxKbps) {
         appliedBitrate_ = bitrate;
+        lastResetTick = now;
         return true;
     }
     params_.mfx.TargetKbps = targetKbps;
@@ -681,6 +696,7 @@ bool QsvEncoder::applyBitrateResetLocked(int bitrate) {
     mfx::mfxStatus st = fn_.encReset(session_, &params_);
     if (st >= mfx::MFX_ERR_NONE) {
         appliedBitrate_ = bitrate;
+        lastResetTick = now;
         return true;
     }
     return false;
@@ -694,40 +710,49 @@ void QsvEncoder::setBitrate(int bitrate) {
 }
 
 bool QsvEncoder::encodeTexture(ID3D11Texture2D* texture, int64_t pts, bool key, std::string* err) {
-    if (!texture || !staging_ || !captureContext_) {
+    if (!texture || !staging_[0] || !staging_[1] || !captureContext_) {
         if (err) *err = "QSV staging device not ready";
         return false;
     }
-    SurfaceSlot* slot = nullptr;
-    {
-        std::lock_guard lk(encodeMutex_);
-        slot = acquireSurface();
-        if (!slot) {
-            if (err) *err = "No free QSV input surface";
-            return false;
-        }
-        captureContext_->CopyResource(staging_, texture);
-        D3D11_MAPPED_SUBRESOURCE src{};
-        if (!setHrError(captureContext_->Map(staging_, 0, D3D11_MAP_READ, 0, &src),
-                        "Map QSV staging frame", err)) {
-            return false;
-        }
-        const auto* srcBytes = static_cast<const uint8_t*>(src.pData);
-        uint8_t* dstY = slot->surface.Data.Y;
-        uint8_t* dstUV = slot->surface.Data.UV;
-        const size_t pitch = static_cast<size_t>(alignedWidth_);
-        const size_t copyW = static_cast<size_t>(width_);
+    std::lock_guard lk(encodeMutex_);
+    SurfaceSlot* slot = acquireSurface();
+    if (!slot) {
+        if (err) *err = "No free QSV input surface";
+        return false;
+    }
+    // Queue copy into write slot on AMD GPU, map previous slot so CopyResource and Map overlap.
+    const int writeIdx = stagingWrite_;
+    const int readIdx = stagingPrimed_ ? (writeIdx ^ 1) : writeIdx;
+    captureContext_->CopyResource(staging_[writeIdx], texture);
+    stagingWrite_ = writeIdx ^ 1;
+    stagingPrimed_ = true;
+
+    D3D11_MAPPED_SUBRESOURCE src{};
+    if (!setHrError(captureContext_->Map(staging_[readIdx], 0, D3D11_MAP_READ, 0, &src),
+                    "Map QSV staging frame", err)) {
+        return false;
+    }
+    const auto* srcBytes = static_cast<const uint8_t*>(src.pData);
+    uint8_t* dstY = slot->surface.Data.Y;
+    uint8_t* dstUV = slot->surface.Data.UV;
+    const size_t pitch = static_cast<size_t>(alignedWidth_);
+    const size_t copyW = static_cast<size_t>(width_);
+    const int uvRows = height_ / 2;
+    if (src.RowPitch == pitch && copyW == pitch) {
+        const size_t planeY = pitch * static_cast<size_t>(height_);
+        std::memcpy(dstY, srcBytes, planeY);
+        std::memcpy(dstUV, srcBytes + planeY, planeY / 2);
+    } else {
         for (int y = 0; y < height_; ++y) {
             std::memcpy(dstY + y * pitch, srcBytes + static_cast<size_t>(y) * src.RowPitch, copyW);
         }
         const uint8_t* srcUV = srcBytes + static_cast<size_t>(height_) * src.RowPitch;
-        const int uvRows = height_ / 2;
         for (int y = 0; y < uvRows; ++y) {
             std::memcpy(dstUV + y * pitch, srcUV + static_cast<size_t>(y) * src.RowPitch, copyW);
         }
-        captureContext_->Unmap(staging_, 0);
-        return submitSurface(slot, pts, key, err);
     }
+    captureContext_->Unmap(staging_[readIdx], 0);
+    return submitSurface(slot, pts, key, err);
 }
 
 bool QsvEncoder::encodeNv12(const uint8_t* nv12, int64_t pts, bool key, std::string* err) {
@@ -791,7 +816,7 @@ bool QsvEncoder::submitSurface(SurfaceSlot* slot, int64_t pts, bool key, std::st
     for (int retry = 0; retry < 100; ++retry) {
         st = fn_.encFrameAsync(session_, pCtrl, &slot->surface, &bitstream_, &syncp);
         if (st == mfx::MFX_WRN_DEVICE_BUSY) {
-            Sleep(1);
+            if (retry < 3) SwitchToThread(); else Sleep(1);
             continue;
         }
         break;
@@ -841,7 +866,7 @@ bool QsvEncoder::drain(unsigned /*timeoutMs*/, std::string* err) {
         mfx::mfxStatus st = fn_.encFrameAsync(session_, nullptr, nullptr, &bitstream_, &syncp);
         if (st == mfx::MFX_ERR_MORE_DATA) break;
         if (st == mfx::MFX_WRN_DEVICE_BUSY) {
-            Sleep(1);
+            if (retry < 3) SwitchToThread(); else Sleep(1);
             continue;
         }
         if (st < mfx::MFX_ERR_NONE) {

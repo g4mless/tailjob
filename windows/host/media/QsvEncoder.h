@@ -101,7 +101,9 @@ private:
 
     ID3D11Device* captureDevice_ = nullptr;
     ID3D11DeviceContext* captureContext_ = nullptr;
-    ID3D11Texture2D* staging_ = nullptr;
+    ID3D11Texture2D* staging_[2]{};
+    int stagingWrite_ = 0;
+    bool stagingPrimed_ = false;
 
     std::vector<SurfaceSlot> surfaces_;
     std::vector<uint8_t> bitstreamBuf_;
